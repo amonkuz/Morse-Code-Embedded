@@ -20,10 +20,12 @@ const uint16_t freq       = 500;
 const uint8_t  MAX_LENGTH = 5;
 const uint32_t DEBOUNCE   = 200;
 const uint32_t RESET_TIME = 400;
+const uint16_t DOT_MS     = 120;
 
 enum Mode {
   TRANSLATE,
-  TEST
+  TEST,
+  LISTEN
 };
 
 //-------------------
@@ -32,7 +34,7 @@ enum Mode {
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 //-------------------
-// BEGIN GLOBAL DATA
+// BEGIN GLOBAL MORSE DATA
 //-------------------
 
 // Decimal encoded Morse Code characters
@@ -44,6 +46,8 @@ const uint8_t morseArray[36] = {
   14, 30, 12, 22, 20, 19 
 };
 
+// Used in listen mode to store the character that the user is supposed to key back in.
+char listenTarget;
 
 // Morse code that the user inputs, LSB starts at 1
 uint8_t  inputChar = 1;
@@ -59,7 +63,7 @@ bool previousDot = false;
 bool previousDash = false;
 
 //-------------------
-// TEST MODE DATA
+// BEGIN TEST MODE DATA
 //-------------------
 
 // Mode change variables
@@ -85,7 +89,7 @@ bool testComplete = false;
 // Interrupt service routine for changing user mode
 void modeChangeISR(){
   uint32_t curTime = millis();
-
+  // If the debounce check is good, set the mode flag and reset last interrupt timestamp.
   if (curTime - lastInterrupt >= DEBOUNCE) {
     modeChangeRequested = true;
     lastInterrupt = curTime;
@@ -120,7 +124,7 @@ void appendBit(uint8_t bit){
     testStarted = true;
     testStartTime = curTime;
   }
-
+  // logical shift left, OR with new input bit
   inputChar = (inputChar << 1) | bit;
   inputLen++;
 
@@ -128,6 +132,7 @@ void appendBit(uint8_t bit){
   receiving = true;
 }
 
+// Clears all inputs to their initialized values
 void resetUserInputs(){
   inputChar = 1;
   inputLen = 0;
@@ -148,6 +153,10 @@ void displayMode(){
   {
     display.println("TRANSLATE MODE");
   }
+  else if (currentMode == LISTEN)
+  {
+    display.println("LISTEN MODE");
+  }
   else
   {
     display.println("TEST MODE");
@@ -157,6 +166,7 @@ void displayMode(){
 
 void beginTest(){
   for (uint8_t i = 0; i < MAX_LENGTH; i++) {
+    // generate the radom sequence of 5 characters
     testTarget[i] = testCharacters[random(0, sizeof(testCharacters) - 1)];
     testInput[i] = '_';
   }
@@ -166,7 +176,7 @@ void beginTest(){
 
   curTestPosition = 0;
   correctCount = 0;
-
+  // Time start zeroed
   testStartTime = 0;
   testEndTime = 0;
 
@@ -175,6 +185,7 @@ void beginTest(){
 }
 
 float calculateCPM(uint32_t curTime) {
+  // Keep at 0 if the test never started
   if (!testStarted)
     return 0.0;
 
@@ -190,10 +201,12 @@ float calculateCPM(uint32_t curTime) {
   if (elapsedTime == 0)
     return 0.0;
 
+  // return the value as CPM
   return (curTestPosition * 60000.0f) / elapsedTime;
 }
 
 // Draws the complete test-mode screen.
+// Includes randomized target, user input, and CPM calc value
 void displayTest(uint32_t curTime) {
   display.clearDisplay();
   display.setCursor(0, 0);
@@ -240,9 +253,50 @@ void processTestCharacter(char entered, uint32_t curTime) {
   displayTest(curTime);
 }
 
+void playMorse(char c) {
+  // find the character in the lookup table
+  uint8_t idx  = (c <= '9') ? c - '0' : c - 'A' + 10;
+  uint8_t code = morseArray[idx];
+  int8_t top = 7; // 7th bit is the "start"
+  while (!(code & (1 << top))) top--;        // find the start-marker bit
+  // run through the binary num, playing a different tone depending on 1 or zero
+  for (int8_t b = top - 1; b >= 0; b--) {
+    tone(buzzer, freq);
+    // delay for 120 ms on dot, and 3*120 = 360ms on dash
+    delay((code & (1 << b)) ? DOT_MS : 3 * DOT_MS);  // 1 = dot, 0 = dash
+    noTone(buzzer);
+    delay(DOT_MS);                           // gap between symbols
+  }
+}
+
+void nextListenChar() {
+  //get random character
+  listenTarget = testCharacters[random(0, sizeof(testCharacters) - 1)];
+  display.clearDisplay(); display.setCursor(0, 0);
+  display.println("LISTEN MODE"); display.println("Listen...");
+  display.display();
+  // play the corresponding sound
+  playMorse(listenTarget);
+  display.println("Key it back:"); display.display();
+}
+
+void processListenCharacter(char entered) {
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("LISTEN MODE");
+  display.println(entered == listenTarget ? "Correct!" : "Wrong");
+  display.print("You: ");    display.println(entered);
+  display.print("Answer: "); display.println(listenTarget);
+  display.display();
+  delay(1500);
+  nextListenChar();
+}
+
 void changeUserMode(){
   if (currentMode == TRANSLATE)
     currentMode = TEST;
+  else if (currentMode == TEST)
+    currentMode = LISTEN;
   else
     currentMode = TRANSLATE;
 
@@ -257,6 +311,9 @@ void changeUserMode(){
   if (currentMode == TEST) {
     beginTest();
     displayTest(millis());
+  }
+  else if (currentMode == LISTEN) {
+    nextListenChar();
   }
   else {
     displayMode();
@@ -290,7 +347,7 @@ void setup() {
 
   // Mode change interrupt triggers on button press, HIGH -> LOW
   attachInterrupt(digitalPinToInterrupt(modeButton), modeChangeISR, FALLING);
-  randomSeed(analogRead(A0) ^ micros());
+  randomSeed(analogRead(A0) ^ micros()); // seed randomizer for the modes
 
   displayMode();
 }
@@ -309,6 +366,7 @@ void loop() {
     interrupts();
 
     // Only change modes if the physical button is really pressed
+    // This prevents the accidental change from voltage dip
     if (digitalRead(modeButton) == LOW) {
       changeUserMode();
     }
@@ -353,8 +411,12 @@ void loop() {
     if (currentMode == TRANSLATE)
     {
       displayChar(out);
-    }  
-    else
+    }
+    else if (currentMode == LISTEN)
+    {
+      processListenCharacter(out);
+    }
+    else // currentMode == TEST
     {
       processTestCharacter(out, curTime);
     }
